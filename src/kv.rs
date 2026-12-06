@@ -6,6 +6,7 @@ use uuid::Uuid;
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct KeyValueRecord {
+    pub table: String,
     pub key: String,
     pub value: Option<String>,
     pub duration_secs: Option<u64>,
@@ -45,14 +46,17 @@ pub struct KeyValue {
 
     storage: HashMap<String, ValueRecord>,
 
+    table_name: String, // represents the table name
+
     // represents the whole store today; will map 1:1 to a table once multi-table support lands
     table_version: Uuid,
 }
 
 impl KeyValue {
-    pub fn new() -> Self {
+    pub fn new(table_name: String) -> Self {
         KeyValue {
             storage: HashMap::new(),
+            table_name,
             table_version: Uuid::new_v4(),
         }
     }
@@ -93,7 +97,12 @@ impl KeyValue {
         let new_key_version = Uuid::new_v4();
         let new_table_version = Uuid::new_v4();
         if let Err(reason) = self.verify_version(&key, value_record.version, current_time_secs) {
-            return Err(format!("version mismatch for key '{}': expected {}, got {}", key, reason, value_record.version));
+            let record = self.live(&key, current_time_secs);
+            let value = match record {
+                Some(r) => r.value.clone(),
+                None => String::new(),
+            };
+            return Err(format!("version mismatch for table '{}', key '{}', value '{}': expected {}, got {}", self.table_name, key, value, reason, value_record.version));
         }
 
         // Compute everything the response needs BEFORE key/record get moved into storage.
@@ -137,6 +146,7 @@ impl KeyValue {
             self.table_version = new_table_version;
         }
         let external_record = KeyValueRecord {
+            table: self.table_name.clone(),
             key: key_for_response,
             value: Some(value),
             duration_secs: Some(duration_secs),
@@ -151,6 +161,7 @@ impl KeyValue {
         let record = self.live(key, current_time_secs)
             .ok_or_else(|| format!("key '{}' not found", key))?;
         Ok(KeyValueRecord {
+            table: self.table_name.clone(),
             key: key.to_string(),
             value: Some(record.value.clone()),
             duration_secs: Some(record.duration_secs),
@@ -171,6 +182,7 @@ impl KeyValue {
         self.storage.remove(key);
         self.table_version = new_table_version;
         let external_record = KeyValueRecord {
+            table: self.table_name.clone(),
             key: key.to_string(),
             value: None,
             duration_secs: None,
@@ -189,6 +201,7 @@ impl KeyValue {
         self.storage.clear();
         self.table_version = new_table_version;
         let external_record = KeyValueRecord {
+            table: self.table_name.clone(),
             key: "".to_string(),
             value: None,
             duration_secs: None,
@@ -201,6 +214,7 @@ impl KeyValue {
 
     pub fn get_table_version(&self) -> Result<KeyValueRecord, String> {
         let external_record = KeyValueRecord {
+            table: self.table_name.clone(),
             key: "".to_string(),
             value: None,
             duration_secs: None,
@@ -240,7 +254,7 @@ mod tests {
 
     #[test]
     fn expired_key_is_absent_before_sweeper_runs() {
-        let mut kv = KeyValue::new();
+        let mut kv = KeyValue::new("table".into());
         kv.set("k".into(), &rec(Some("v".into()), Some(2), None), 1_000).unwrap();
         assert!(kv.get("k", 1_001).is_ok());
         assert!(kv.get("k", 1_002).is_err()); // expires exactly at 1002
@@ -250,14 +264,14 @@ mod tests {
 
     #[test]
     fn zero_duration_never_expires() {
-        let mut kv = KeyValue::new();
+        let mut kv = KeyValue::new("table".into());
         kv.set("k".into(), &rec(Some("v".into()), Some(0), None), 1_000).unwrap();
         assert!(kv.get("k", u64::MAX - 1).is_ok());
     }
 
     #[test]
     fn omitted_duration_nonexistent_uses_default_ttl() {
-        let mut kv = KeyValue::new();
+        let mut kv = KeyValue::new("table".into());
         let r = kv.set("k".into(), &rec(Some("v".into()), None, None), 1_000).unwrap();
         assert_eq!(r.duration_secs, Some(DEFAULT_TTL_SECS));
         assert!(kv.get("k", 1_000 + DEFAULT_TTL_SECS - 1).is_ok());
@@ -266,7 +280,7 @@ mod tests {
 
     #[test]
     fn omitted_duration_existent_uses_prior_ttl() {
-        let mut kv = KeyValue::new();
+        let mut kv = KeyValue::new("table".into());
         let r0 = kv.set("k".into(), &rec(Some("v".into()), Some(100), None), 1_000).unwrap();
         let r = kv.set("k".into(), &rec(Some("v2".into()), None, Some(r0.version)), 1_005).unwrap();
         assert_eq!(r.duration_secs, Some(100));
@@ -276,28 +290,28 @@ mod tests {
 
     #[test]
     fn huge_duration_saturates_instead_of_overflowing() {
-        let mut kv = KeyValue::new();
+        let mut kv = KeyValue::new("table".into());
         let r = kv.set("k".into(), &rec(Some("v".into()), Some(u64::MAX), None), 1_000).unwrap();
         assert_eq!(r.expiration_secs, Some(u64::MAX));
     }
 
     #[test]
     fn omitted_value_on_create_is_error() {
-        let mut kv = KeyValue::new();
+        let mut kv = KeyValue::new("table".into());
         let r0 = kv.set("k".into(), &rec(None, Some(100), None), 1_000);
         assert!(r0.is_err());
     }
 
     #[test]
     fn empty_value_on_create_is_error() {
-        let mut kv = KeyValue::new();
+        let mut kv = KeyValue::new("table".into());
         let r = kv.set("k".into(), &rec(Some(String::new()), Some(100), None), 1_000);
         assert!(r.is_err());
     }
 
     #[test]
     fn omitted_value_on_update_preserves_value() {
-        let mut kv = KeyValue::new();
+        let mut kv = KeyValue::new("table".into());
         let r0 = kv.set("k".into(), &rec(Some("v".into()), Some(100), None), 1_000).unwrap();
         let r = kv.set("k".into(), &rec(None, Some(200), Some(r0.version)), 1_005).unwrap();
         assert_eq!(r.duration_secs, Some(200));
@@ -308,7 +322,7 @@ mod tests {
 
     #[test]
     fn empty_value_on_update_preserves_value() {
-        let mut kv = KeyValue::new();
+        let mut kv = KeyValue::new("table".into());
         let r0 = kv.set("k".into(), &rec(Some("v".into()), Some(100), None), 1_000).unwrap();
         let r = kv.set("k".into(), &rec(Some(String::new()), Some(200), Some(r0.version)), 1_005).unwrap();
         assert_eq!(r.duration_secs, Some(200));
@@ -319,7 +333,7 @@ mod tests {
 
     #[test]
     fn omitted_value_and_duration_on_update_renews() {
-        let mut kv = KeyValue::new();
+        let mut kv = KeyValue::new("table".into());
         let r0 = kv.set("k".into(), &rec(Some("v".into()), Some(100), None), 1_000).unwrap();
         let r = kv.set("k".into(), &rec(None, None, Some(r0.version)), 1_005).unwrap();
         assert_eq!(r.duration_secs, Some(100));
@@ -330,7 +344,7 @@ mod tests {
 
     #[test]
     fn keep_warm_requires_current_version_and_preserves_it() {
-        let mut kv = KeyValue::new();
+        let mut kv = KeyValue::new("table".into());
         let r0 = kv.set("k".into(), &rec(Some("v".into()), Some(100), None), 1_000).unwrap();
         assert!(kv.set("k".into(), &rec(None, None, None), 1_005).is_err());               // missing version
         assert!(kv.set("k".into(), &rec(None, None, Some(Uuid::new_v4())), 1_005).is_err()); // wrong version
@@ -357,7 +371,7 @@ mod tests {
 
     #[test]
     fn changing_duration_behavior_gives_new_version() {
-        let mut kv = KeyValue::new();
+        let mut kv = KeyValue::new("table".into());
         let r0 = kv.set("k".into(), &rec(Some("v".into()), Some(100), None), 1_000).unwrap();
         assert!(kv.set("k".into(), &rec(None, None, None), 1_005).is_err());               // missing version
         assert!(kv.set("k".into(), &rec(None, None, Some(Uuid::new_v4())), 1_005).is_err()); // wrong version
@@ -377,7 +391,7 @@ mod tests {
 
     #[test]
     fn omitted_duration_keeps_never_expires() {
-        let mut kv = KeyValue::new();
+        let mut kv = KeyValue::new("table".into());
         let r0 = kv.set("k".into(), &rec(Some("v".into()), Some(0), None), 1_000).unwrap();
         let r1 = kv.set("k".into(), &rec(Some("v2".into()), None, Some(r0.version)), 1_005).unwrap();
         assert_eq!(r1.duration_secs, Some(0));
@@ -386,7 +400,7 @@ mod tests {
 
     #[test]
     fn omitted_fields_on_expired_key_are_treated_as_create() {
-        let mut kv = KeyValue::new();
+        let mut kv = KeyValue::new("table".into());
         let r0 = kv.set("k".into(), &rec(Some("v".into()), Some(10), None), 1_000).unwrap();
         assert!(kv.set("k".into(), &rec(None, None, Some(r0.version)), 1_010).is_err());
         assert!(kv.set("k".into(), &rec(None, None, None), 1_010).is_err());

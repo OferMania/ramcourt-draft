@@ -54,7 +54,7 @@ pub async fn http_set(State(state): State<ServerState>, Path(identifier): Path<S
         if store.contains_key(&table) {
             return (StatusCode::BAD_REQUEST, Json("table already exists")).into_response();
         } else {
-            store.insert(table.clone(), KeyValue::new());
+            store.insert(table.clone(), KeyValue::new(table.clone()));
             match store[&table].get_table_version() {
                 Ok(table_version) => {
                     match persist_to_file(&store, &state.path()) {
@@ -69,7 +69,7 @@ pub async fn http_set(State(state): State<ServerState>, Path(identifier): Path<S
     }
 
     if !store.contains_key(&table) {
-        store.insert(table.clone(), KeyValue::new());
+        store.insert(table.clone(), KeyValue::new(table.clone()));
         match store[&table].get_table_version() {
             Err(e) => return (StatusCode::BAD_REQUEST, Json(e)).into_response(),
             _ => {
@@ -196,6 +196,7 @@ pub async fn enumerate_table(State(state): State<ServerState>, Path(table): Path
         match store[&table].get(&key, current_time_secs) {
             Ok(record) => {
                 key_values.push(KeyValueRecord {
+                    table: table.clone(),
                     key: key.clone(),
                     value: record.value.clone(),
                     duration_secs: record.duration_secs,
